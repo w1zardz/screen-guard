@@ -1,0 +1,6 @@
+dist/
+*.exe
+*.log
+*.ini
+diag.txt
+.codegraph/
