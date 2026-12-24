@@ -17,25 +17,48 @@ namespace ScreenGuard
         private const string MutexName = "Local\\ScreenGuard_DisplayOnly_Mutex_v1";
         private const string OffNowEventName = "Local\\ScreenGuard_OffNow_Event_v1";
         private const string OnNowEventName = "Local\\ScreenGuard_OnNow_Event_v1";
+        private const string RestoreBrightEventName = "Local\\ScreenGuard_RestoreBright_Event_v1";
 
         [STAThread]
         static void Main(string[] args)
         {
+            Native.EnablePerMonitorDpiAwareness();
+
             bool diag = false;
             bool offNow = false;
             bool onNow = false;
+            bool restoreBright = false;
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i].Trim().ToLowerInvariant();
                 if (a == "--diag") diag = true;
                 if (a == "--off-now") offNow = true;
                 if (a == "--on-now") onNow = true;
+                if (a == "--restore-brightness") restoreBright = true;
             }
 
             if (diag)
             {
                 RunDiagnostics();
                 return;
+            }
+
+            if (restoreBright)
+            {
+                try
+                {
+                    using (EventWaitHandle ev = EventWaitHandle.OpenExisting(RestoreBrightEventName))
+                    {
+                        ev.Set();
+                        return;
+                    }
+                }
+                catch
+                {
+                    GuardConfig cfg = GuardConfig.Load(Path.Combine(GuardForm.GetAppDir(), "config.ini"));
+                    MonitorController.ForceRestoreAllBrightnessSync(cfg.UsbHubMonitorMatch);
+                    return;
+                }
             }
 
             if (onNow)
@@ -50,7 +73,9 @@ namespace ScreenGuard
                 }
                 catch
                 {
+                    GuardConfig cfg = GuardConfig.Load(Path.Combine(GuardForm.GetAppDir(), "config.ini"));
                     MonitorController.WakeDpmsFallback();
+                    MonitorController.RecoverSavedBrightnessIfAny(cfg.UsbHubMonitorMatch);
                     return;
                 }
             }
@@ -81,7 +106,7 @@ namespace ScreenGuard
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (GuardForm form = new GuardForm(OffNowEventName, OnNowEventName, offNow))
+                using (GuardForm form = new GuardForm(OffNowEventName, OnNowEventName, RestoreBrightEventName, offNow))
                 {
                     Application.Run(form);
                 }
@@ -93,13 +118,15 @@ namespace ScreenGuard
             GuardConfig cfg = GuardConfig.Load(Path.Combine(GuardForm.GetAppDir(), "config.ini"));
             int state;
             int hr = Native.SHQueryUserNotificationState(out state);
-            bool fs = GuardForm.CheckFullscreenNow();
+            string fsApp = WindowWatcher.FindFullscreenApp();
+            string keepApp = WindowWatcher.FindKeepAwakeApp(cfg.KeepAwakeProcesses);
             string mons = MonitorController.ProbeMonitorsSummary(cfg.UsbHubMonitorMatch);
             string msg = string.Format(
-                "ScreenGuard diag OK | QUNS={0} (hr=0x{1:X}) | Fullscreen={2} | StartupLnk={3}{4}{5}",
+                "ScreenGuard diag OK | QUNS={0} (hr=0x{1:X}) | Fullscreen={2} | KeepAwakeApp={3} | StartupLnk={4}{5}{6}",
                 state,
                 hr,
-                fs,
+                string.IsNullOrEmpty(fsApp) ? "False" : fsApp,
+                string.IsNullOrEmpty(keepApp) ? "None" : keepApp,
                 File.Exists(GuardForm.GetStartupShortcutPath()),
                 Environment.NewLine,
                 mons
@@ -142,6 +169,7 @@ namespace ScreenGuard
         public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 
         public const int GWL_STYLE = -16;
+        public const int GWL_EXSTYLE = -20;
         public const int WS_CAPTION = 0x00C00000;
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_TRANSPARENT = 0x00000020;
@@ -151,6 +179,10 @@ namespace ScreenGuard
 
         public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
         public const uint MONITOR_DEFAULTTONEAREST = 2;
+        public const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
+
+        public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        public const int DWMWA_CLOAKED = 14;
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public const uint SWP_NOSIZE = 0x0001;
@@ -220,6 +252,32 @@ namespace ScreenGuard
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        public struct MONITORINFOEX
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string szDevice;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        public struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceString;
+            public uint StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceKey;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
         public struct PHYSICAL_MONITOR
         {
             public IntPtr hPhysicalMonitor;
@@ -228,6 +286,7 @@ namespace ScreenGuard
         }
 
         public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RegisterRawInputDevices(
@@ -267,7 +326,19 @@ namespace ScreenGuard
         public static extern int SHQueryUserNotificationState(out int pquns);
 
         [DllImport("user32.dll")]
-        public static extern IntPtr GetForegroundWindow();
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetShellWindow();
@@ -277,6 +348,12 @@ namespace ScreenGuard
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -290,8 +367,20 @@ namespace ScreenGuard
         [DllImport("user32.dll")]
         public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
         [DllImport("user32.dll")]
         public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
@@ -322,6 +411,252 @@ namespace ScreenGuard
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDPIAware();
+
+        public static void EnablePerMonitorDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+                if (!SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                {
+                    SetProcessDPIAware();
+                }
+            }
+            catch
+            {
+                try { SetProcessDPIAware(); } catch { }
+            }
+        }
+    }
+
+    static class WindowWatcher
+    {
+        private static readonly int SelfPid = Process.GetCurrentProcess().Id;
+
+        private static bool IsCloaked(IntPtr hWnd)
+        {
+            int cloaked = 0;
+            if (Native.DwmGetWindowAttribute(hWnd, Native.DWMWA_CLOAKED, out cloaked, 4) == 0)
+            {
+                return cloaked != 0;
+            }
+            return false;
+        }
+
+        private static string SafeProcessName(uint pid)
+        {
+            if (pid == 0 || (int)pid == SelfPid) return "";
+            try
+            {
+                using (Process p = Process.GetProcessById((int)pid))
+                {
+                    return p.ProcessName ?? "";
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string GetEffectiveProcessName(IntPtr hWnd)
+        {
+            uint pid = 0;
+            Native.GetWindowThreadProcessId(hWnd, out pid);
+            string pname = SafeProcessName(pid);
+
+            // UWP / MSIX windows hosted inside ApplicationFrameHost own a child CoreWindow with the real app PID
+            if (pname.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+            {
+                string childName = null;
+                Native.EnumChildWindows(hWnd, delegate(IntPtr child, IntPtr l)
+                {
+                    uint cpid = 0;
+                    Native.GetWindowThreadProcessId(child, out cpid);
+                    if (cpid != 0 && cpid != pid)
+                    {
+                        string cn = SafeProcessName(cpid);
+                        if (!string.IsNullOrEmpty(cn) && !cn.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                        {
+                            childName = cn;
+                            return false;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (!string.IsNullOrEmpty(childName)) return childName;
+            }
+            return pname;
+        }
+
+        private static bool IsSystemShellWindow(IntPtr hWnd, string cls, string pname)
+        {
+            if (hWnd == Native.GetShellWindow() || hWnd == Native.GetDesktopWindow()) return true;
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
+                || cls == "Windows.UI.Core.CoreWindow" || cls == "ApplicationManager_ImmersiveShellWindow"
+                || cls == "ForegroundStaging" || cls == "EdgeUiInputTopWndClass")
+            {
+                return true;
+            }
+            if (pname.Equals("explorer", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("LockApp", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase)
+                || pname.Equals("GameBar", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static string FindKeepAwakeApp(string csvList)
+        {
+            if (string.IsNullOrWhiteSpace(csvList)) return null;
+            string[] raw = csvList.Split(',');
+            List<string> tokens = new List<string>();
+            for (int i = 0; i < raw.Length; i++)
+            {
+                string t = raw[i].Trim();
+                if (t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    t = t.Substring(0, t.Length - 4);
+                }
+                if (t.Length > 0) tokens.Add(t);
+            }
+            if (tokens.Count == 0) return null;
+
+            string matched = null;
+            Native.EnumWindows(delegate(IntPtr hWnd, IntPtr l)
+            {
+                if (!Native.IsWindowVisible(hWnd) || Native.IsIconic(hWnd) || IsCloaked(hWnd))
+                {
+                    return true;
+                }
+
+                Native.RECT r;
+                if (!Native.GetWindowRect(hWnd, out r)) return true;
+                if ((r.Right - r.Left) < 80 || (r.Bottom - r.Top) < 80) return true;
+
+                string pname = GetEffectiveProcessName(hWnd);
+                if (string.IsNullOrEmpty(pname)) return true;
+
+                for (int i = 0; i < tokens.Count; i++)
+                {
+                    if (pname.Equals(tokens[i], StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = pname;
+                        return false;
+                    }
+                }
+
+                // Fallback: match window title for UWP / packaged apps (e.g. "Elgato Studio")
+                StringBuilder titleSb = new StringBuilder(160);
+                if (Native.GetWindowText(hWnd, titleSb, titleSb.Capacity) > 0)
+                {
+                    string title = titleSb.ToString();
+                    for (int i = 0; i < tokens.Count; i++)
+                    {
+                        string spaced = tokens[i].Replace('.', ' ');
+                        if (title.IndexOf(spaced, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            matched = spaced;
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return matched;
+        }
+
+        public static string FindFullscreenApp()
+        {
+            // Never trust QUNS_BUSY (2): Windows 11 Do-Not-Disturb / Focus Assist sets QUNS_BUSY!
+            int state;
+            if (Native.SHQueryUserNotificationState(out state) == 0 && state == Native.QUNS_RUNNING_D3D_FULL_SCREEN)
+            {
+                return "D3D-Fullscreen";
+            }
+
+            string found = null;
+            Native.EnumWindows(delegate(IntPtr hWnd, IntPtr l)
+            {
+                if (!Native.IsWindowVisible(hWnd) || Native.IsIconic(hWnd) || IsCloaked(hWnd))
+                {
+                    return true;
+                }
+
+                uint pid = 0;
+                Native.GetWindowThreadProcessId(hWnd, out pid);
+                if ((int)pid == SelfPid) return true;
+
+                // Ignore click-through / tool / non-activatable overlays (NVIDIA Overlay, GameBar, etc.)
+                int exStyle = Native.GetWindowLong(hWnd, Native.GWL_EXSTYLE);
+                if ((exStyle & (Native.WS_EX_TRANSPARENT | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE)) != 0)
+                {
+                    return true;
+                }
+
+                Native.RECT wr;
+                if (!Native.GetWindowRect(hWnd, out wr)) return true;
+
+                IntPtr hMon = Native.MonitorFromWindow(hWnd, Native.MONITOR_DEFAULTTONEAREST);
+                if (hMon == IntPtr.Zero) return true;
+                Native.MONITORINFO mi = new Native.MONITORINFO();
+                mi.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
+                if (!Native.GetMonitorInfo(hMon, ref mi)) return true;
+
+                bool coversMonitor = wr.Left <= mi.rcMonitor.Left + 2
+                    && wr.Top <= mi.rcMonitor.Top + 2
+                    && wr.Right >= mi.rcMonitor.Right - 2
+                    && wr.Bottom >= mi.rcMonitor.Bottom - 2;
+                if (!coversMonitor) return true;
+
+                StringBuilder clsSb = new StringBuilder(64);
+                Native.GetClassName(hWnd, clsSb, clsSb.Capacity);
+                string cls = clsSb.ToString();
+                string pname = GetEffectiveProcessName(hWnd);
+                if (IsSystemShellWindow(hWnd, cls, pname)) return true;
+
+                int style = Native.GetWindowLong(hWnd, Native.GWL_STYLE);
+                bool hasCaption = (style & Native.WS_CAPTION) == Native.WS_CAPTION;
+                bool isZoomed = Native.IsZoomed(hWnd);
+
+                // Normal maximized desktop windows (Chrome/IDE/etc.) have IsZoomed=true and WS_CAPTION.
+                // True fullscreen video/games either remove WS_CAPTION or are not WS_MAXIMIZE while covering rcMonitor.
+                if (isZoomed && hasCaption) return true;
+
+                bool monitorHasTaskbar = mi.rcWork.Left != mi.rcMonitor.Left
+                    || mi.rcWork.Top != mi.rcMonitor.Top
+                    || mi.rcWork.Right != mi.rcMonitor.Right
+                    || mi.rcWork.Bottom != mi.rcMonitor.Bottom;
+
+                if (monitorHasTaskbar)
+                {
+                    found = string.IsNullOrEmpty(pname) ? "Fullscreen" : pname;
+                    return false;
+                }
+                else if (!hasCaption && !isZoomed)
+                {
+                    found = string.IsNullOrEmpty(pname) ? "Fullscreen" : pname;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return found;
+        }
     }
 
     sealed class BlackoutCurtain : Form
@@ -390,12 +725,41 @@ namespace ScreenGuard
     static class MonitorController
     {
         private static readonly object _ddcLock = new object();
-        private static readonly Dictionary<int, uint> _savedBrightness = new Dictionary<int, uint>();
+        // Keyed by stable hardware DeviceID (never volatile EnumDisplayMonitors index!)
+        private static readonly Dictionary<string, uint> _savedBrightness = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, uint> _normalBrightness = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         private static int _ddcGen = 0;
 
         private static string SavedBrightnessPath()
         {
             return Path.Combine(GuardForm.GetAppDir(), "saved_brightness.ini");
+        }
+
+        private static string NormalBrightnessPath()
+        {
+            return Path.Combine(GuardForm.GetAppDir(), "normal_brightness.ini");
+        }
+
+        private static string GetMonitorStableId(IntPtr hMon, string desc, int fallbackIdx)
+        {
+            try
+            {
+                Native.MONITORINFOEX mi = new Native.MONITORINFOEX();
+                mi.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFOEX));
+                if (Native.GetMonitorInfo(hMon, ref mi) && !string.IsNullOrEmpty(mi.szDevice))
+                {
+                    Native.DISPLAY_DEVICE dd = new Native.DISPLAY_DEVICE();
+                    dd.cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE));
+                    if (Native.EnumDisplayDevices(mi.szDevice, 0, ref dd, Native.EDD_GET_DEVICE_INTERFACE_NAME)
+                        && !string.IsNullOrEmpty(dd.DeviceID))
+                    {
+                        return dd.DeviceID.Trim();
+                    }
+                    return mi.szDevice.Trim();
+                }
+            }
+            catch { }
+            return (desc ?? "Mon") + "#" + fallbackIdx;
         }
 
         public static string ProbeMonitorsSummary(string usbHubMatch)
@@ -415,9 +779,10 @@ namespace ScreenGuard
                         uint mn, cur, mx;
                         bool okB = Native.GetMonitorBrightness(arr[i].hPhysicalMonitor, out mn, out cur, out mx);
                         bool keepHubAwake = IsUsbHubHostMonitor(arr[i].szPhysicalMonitorDescription, usbHubMatch);
+                        string id = GetMonitorStableId(hMon, arr[i].szPhysicalMonitorDescription, idx);
                         sb.AppendFormat(
-                            "Mon#{0}: '{1}' Bright={2}({3}) KeepHubAwake={4}{5}",
-                            idx, arr[i].szPhysicalMonitorDescription, okB, cur, keepHubAwake, Environment.NewLine
+                            "Mon#{0}: '{1}' Bright={2}({3}) KeepHubAwake={4} ID={5}{6}",
+                            idx, arr[i].szPhysicalMonitorDescription, okB, cur, keepHubAwake, id, Environment.NewLine
                         );
                     }
                     Native.DestroyPhysicalMonitors(count, arr);
@@ -431,7 +796,6 @@ namespace ScreenGuard
         {
             if (string.IsNullOrEmpty(usbHubMatch) || usbHubMatch.Trim() == "*")
             {
-                // Safe default for unknown setups: keep all monitor USB hubs awake
                 return true;
             }
             if (string.IsNullOrEmpty(desc)) return false;
@@ -448,54 +812,126 @@ namespace ScreenGuard
             return false;
         }
 
-        public static void RecoverSavedBrightnessIfAny(string usbHubMatch)
+        private static void LoadDictFromFile(string path, Dictionary<string, uint> target)
         {
-            string path = SavedBrightnessPath();
             if (!File.Exists(path)) return;
             try
             {
-                lock (_ddcLock)
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                for (int i = 0; i < lines.Length; i++)
                 {
-                    _savedBrightness.Clear();
-                    string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                    for (int i = 0; i < lines.Length; i++)
+                    string line = lines[i].Trim();
+                    int eq = line.LastIndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim();
+                    string vStr = line.Substring(eq + 1).Trim();
+                    uint v;
+                    if (k.Length > 0 && uint.TryParse(vStr, out v))
                     {
-                        string[] parts = lines[i].Trim().Split('=');
-                        int k;
-                        uint v;
-                        if (parts.Length == 2 && int.TryParse(parts[0], out k) && uint.TryParse(parts[1], out v))
-                        {
-                            _savedBrightness[k] = v;
-                        }
+                        target[k] = v;
                     }
                 }
-                RestoreSafeBlackoutSync(usbHubMatch);
             }
             catch { }
         }
 
-        private static void PersistSavedBrightnessLocked()
+        private static void SaveDictToFile(string path, Dictionary<string, uint> dict)
         {
             try
             {
+                if (dict.Count == 0)
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    return;
+                }
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 StringBuilder sb = new StringBuilder();
-                foreach (KeyValuePair<int, uint> kv in _savedBrightness)
+                foreach (KeyValuePair<string, uint> kv in dict)
                 {
                     sb.AppendLine(kv.Key + "=" + kv.Value);
                 }
-                File.WriteAllText(SavedBrightnessPath(), sb.ToString(), Encoding.UTF8);
+                File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
             }
             catch { }
         }
 
-        private static void ClearSavedBrightnessFile()
+        public static void SnapshotNormalBrightnessAsync()
         {
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                string p = SavedBrightnessPath();
-                if (File.Exists(p)) File.Delete(p);
+                lock (_ddcLock)
+                {
+                    LoadDictFromFile(NormalBrightnessPath(), _normalBrightness);
+                    bool changed = false;
+                    int idx = 0;
+                    Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
+                    {
+                        idx++;
+                        uint count = 0;
+                        if (!Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) || count == 0) return true;
+                        Native.PHYSICAL_MONITOR[] arr = new Native.PHYSICAL_MONITOR[count];
+                        if (Native.GetPhysicalMonitorsFromHMONITOR(hMon, count, arr))
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                uint mn, cur, mx;
+                                if (Native.GetMonitorBrightness(arr[i].hPhysicalMonitor, out mn, out cur, out mx) && cur >= 20)
+                                {
+                                    string id = GetMonitorStableId(hMon, arr[i].szPhysicalMonitorDescription, idx);
+                                    uint prev;
+                                    if (!_normalBrightness.TryGetValue(id, out prev) || prev != cur)
+                                    {
+                                        _normalBrightness[id] = cur;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            Native.DestroyPhysicalMonitors(count, arr);
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                    if (changed)
+                    {
+                        SaveDictToFile(NormalBrightnessPath(), _normalBrightness);
+                    }
+                }
+            });
+        }
+
+        public static void RecoverSavedBrightnessIfAny(string usbHubMatch)
+        {
+            lock (_ddcLock)
+            {
+                LoadDictFromFile(NormalBrightnessPath(), _normalBrightness);
+                if (!File.Exists(SavedBrightnessPath())) return;
+                _savedBrightness.Clear();
+                LoadDictFromFile(SavedBrightnessPath(), _savedBrightness);
             }
-            catch { }
+            if (_savedBrightness.Count > 0)
+            {
+                RestoreSafeBlackoutSync(usbHubMatch);
+            }
+        }
+
+        private static bool SetBrightnessVerified(IntPtr pm, uint target, int maxRetries)
+        {
+            int[] delays = new int[] { 80, 250, 500, 900, 1400 };
+            for (int attempt = 0; attempt < maxRetries; attempt++)
+            {
+                bool ok = Native.SetMonitorBrightness(pm, target);
+                int waitMs = attempt < delays.Length ? delays[attempt] : 1000;
+                Thread.Sleep(waitMs);
+                uint mn, cur, mx;
+                if (ok && Native.GetMonitorBrightness(pm, out mn, out cur, out mx))
+                {
+                    if (Math.Abs((int)cur - (int)target) <= 2)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         public static void ApplySafeBlackoutAsync(string usbHubMatch)
@@ -522,20 +958,29 @@ namespace ScreenGuard
                                 IntPtr pm = arr[i].hPhysicalMonitor;
                                 string desc = arr[i].szPhysicalMonitorDescription;
                                 bool keepHub = IsUsbHubHostMonitor(desc, usbHubMatch);
+                                string id = GetMonitorStableId(hMon, desc, idx);
 
-                                uint mn, cur, mx;
-                                if (Native.GetMonitorBrightness(pm, out mn, out cur, out mx))
+                                if (keepHub)
                                 {
-                                    if (!_savedBrightness.ContainsKey(idx) && cur > 5)
+                                    // Keep monitor USB/KVM hub powered: dim backlight to 0 via DDC/CI + blackout curtain
+                                    uint mn, cur, mx;
+                                    if (Native.GetMonitorBrightness(pm, out mn, out cur, out mx))
                                     {
-                                        _savedBrightness[idx] = cur;
+                                        if (!_savedBrightness.ContainsKey(id) && cur > 5)
+                                        {
+                                            _savedBrightness[id] = cur;
+                                            _normalBrightness[id] = cur;
+                                            // Persist BEFORE changing brightness so a crash/wake never loses original brightness
+                                            SaveDictToFile(SavedBrightnessPath(), _savedBrightness);
+                                            SaveDictToFile(NormalBrightnessPath(), _normalBrightness);
+                                        }
+                                        Native.SetMonitorBrightness(pm, mn);
                                     }
-                                    Native.SetMonitorBrightness(pm, mn);
                                 }
-
-                                // Non-hub monitors can safely enter true hardware standby via DDC/CI 0xD6=4
-                                if (!keepHub)
+                                else
                                 {
+                                    // Non-hub monitors: put directly into hardware standby (0xD6=4) WITHOUT altering their brightness register!
+                                    // That way their backlight turns completely off, and when they wake (0xD6=1) they immediately return at native brightness.
                                     Native.SetVCPFeature(pm, Native.VCP_POWER_MODE, 4);
                                 }
                             }
@@ -543,11 +988,6 @@ namespace ScreenGuard
                         }
                         return true;
                     }, IntPtr.Zero);
-
-                    if (_savedBrightness.Count > 0)
-                    {
-                        PersistSavedBrightnessLocked();
-                    }
                 }
             });
         }
@@ -572,6 +1012,7 @@ namespace ScreenGuard
             lock (_ddcLock)
             {
                 int idx = 0;
+                List<string> restoredIds = new List<string>();
                 Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
                 {
                     if (Volatile.Read(ref _ddcGen) != myGen) return false;
@@ -585,14 +1026,26 @@ namespace ScreenGuard
                         {
                             IntPtr pm = arr[i].hPhysicalMonitor;
                             string desc = arr[i].szPhysicalMonitorDescription;
-                            if (!IsUsbHubHostMonitor(desc, usbHubMatch))
+                            bool keepHub = IsUsbHubHostMonitor(desc, usbHubMatch);
+                            string id = GetMonitorStableId(hMon, desc, idx);
+
+                            if (!keepHub)
                             {
                                 Native.SetVCPFeature(pm, Native.VCP_POWER_MODE, 1);
                             }
+
                             uint saved;
-                            if (_savedBrightness.TryGetValue(idx, out saved))
+                            if (_savedBrightness.TryGetValue(id, out saved))
                             {
-                                Native.SetMonitorBrightness(pm, saved);
+                                if (!keepHub)
+                                {
+                                    // Give waking standby monitor time before sending DDC brightness
+                                    Thread.Sleep(400);
+                                }
+                                if (SetBrightnessVerified(pm, saved, 5))
+                                {
+                                    restoredIds.Add(id);
+                                }
                             }
                         }
                         Native.DestroyPhysicalMonitors(count, arr);
@@ -600,11 +1053,86 @@ namespace ScreenGuard
                     return true;
                 }, IntPtr.Zero);
 
-                if (Volatile.Read(ref _ddcGen) == myGen)
+                for (int i = 0; i < restoredIds.Count; i++)
                 {
-                    _savedBrightness.Clear();
-                    ClearSavedBrightnessFile();
+                    _savedBrightness.Remove(restoredIds[i]);
                 }
+                SaveDictToFile(SavedBrightnessPath(), _savedBrightness);
+            }
+        }
+
+        public static void ForceRestoreAllBrightnessAsync(string usbHubMatch)
+        {
+            int myGen = Interlocked.Increment(ref _ddcGen);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ForceRestoreAllBrightnessCore(myGen, usbHubMatch);
+            });
+        }
+
+        public static void ForceRestoreAllBrightnessSync(string usbHubMatch)
+        {
+            int myGen = Interlocked.Increment(ref _ddcGen);
+            ForceRestoreAllBrightnessCore(myGen, usbHubMatch);
+        }
+
+        private static void ForceRestoreAllBrightnessCore(int myGen, string usbHubMatch)
+        {
+            WakeDpmsFallback();
+            lock (_ddcLock)
+            {
+                LoadDictFromFile(NormalBrightnessPath(), _normalBrightness);
+                LoadDictFromFile(SavedBrightnessPath(), _savedBrightness);
+
+                int idx = 0;
+                Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
+                {
+                    if (Volatile.Read(ref _ddcGen) != myGen) return false;
+                    idx++;
+                    uint count = 0;
+                    if (!Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) || count == 0) return true;
+                    Native.PHYSICAL_MONITOR[] arr = new Native.PHYSICAL_MONITOR[count];
+                    if (Native.GetPhysicalMonitorsFromHMONITOR(hMon, count, arr))
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            IntPtr pm = arr[i].hPhysicalMonitor;
+                            string desc = arr[i].szPhysicalMonitorDescription;
+                            string id = GetMonitorStableId(hMon, desc, idx);
+
+                            Native.SetVCPFeature(pm, Native.VCP_POWER_MODE, 1);
+                            Thread.Sleep(200);
+
+                            uint target = 0;
+                            uint saved;
+                            if (_savedBrightness.TryGetValue(id, out saved) && saved >= 20)
+                            {
+                                target = saved;
+                            }
+                            else if (_normalBrightness.TryGetValue(id, out saved) && saved >= 20)
+                            {
+                                target = saved;
+                            }
+                            else
+                            {
+                                uint mn, cur, mx;
+                                if (Native.GetMonitorBrightness(pm, out mn, out cur, out mx) && cur < 20)
+                                {
+                                    target = 80;
+                                }
+                            }
+
+                            if (target > 0 && SetBrightnessVerified(pm, target, 5))
+                            {
+                                _savedBrightness.Remove(id);
+                            }
+                        }
+                        Native.DestroyPhysicalMonitors(count, arr);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                SaveDictToFile(SavedBrightnessPath(), _savedBrightness);
             }
         }
 
@@ -621,13 +1149,13 @@ namespace ScreenGuard
     sealed class GuardConfig
     {
         public int TimeoutMinutes = 5;
-        public bool IgnoreFullscreen = false;
+        public bool IgnoreFullscreen = true;
+        public bool IgnoreKeepAwakeApps = true;
+        public string KeepAwakeProcesses = "Elgato.Studio,4KCaptureUtility,obs64";
         public bool AutoReOffWhenAgentsWake = true;
         public bool KeepSystemAwake = true;
         public bool Paused = false;
         public bool SafeUsbHubMode = true;
-        // Comma-separated monitor name substrings whose built-in USB/KVM hub must stay powered in SafeUsbHubMode.
-        // Use "*" to keep all monitors out of hardware standby (DDC/CI brightness 0 + capture-invisible blackout on all).
         public string UsbHubMonitorMatch = "*";
 
         public static GuardConfig Load(string path)
@@ -650,6 +1178,10 @@ namespace ScreenGuard
                         cfg.TimeoutMinutes = iv;
                     else if (key == "IgnoreFullscreen")
                         cfg.IgnoreFullscreen = IsTrue(val);
+                    else if (key == "IgnoreKeepAwakeApps")
+                        cfg.IgnoreKeepAwakeApps = IsTrue(val);
+                    else if (key == "KeepAwakeProcesses")
+                        cfg.KeepAwakeProcesses = val;
                     else if (key == "AutoReOffWhenAgentsWake")
                         cfg.AutoReOffWhenAgentsWake = IsTrue(val);
                     else if (key == "KeepSystemAwake")
@@ -682,6 +1214,8 @@ namespace ScreenGuard
                 sb.AppendLine("SafeUsbHubMode=" + (SafeUsbHubMode ? "1" : "0"));
                 sb.AppendLine("UsbHubMonitorMatch=" + UsbHubMonitorMatch);
                 sb.AppendLine("IgnoreFullscreen=" + (IgnoreFullscreen ? "1" : "0"));
+                sb.AppendLine("IgnoreKeepAwakeApps=" + (IgnoreKeepAwakeApps ? "1" : "0"));
+                sb.AppendLine("KeepAwakeProcesses=" + KeepAwakeProcesses);
                 sb.AppendLine("AutoReOffWhenAgentsWake=" + (AutoReOffWhenAgentsWake ? "1" : "0"));
                 sb.AppendLine("KeepSystemAwake=" + (KeepSystemAwake ? "1" : "0"));
                 sb.AppendLine("Paused=" + (Paused ? "1" : "0"));
@@ -702,10 +1236,12 @@ namespace ScreenGuard
         private readonly ContextMenuStrip _menu;
         private readonly ToolStripMenuItem _miStatus;
         private readonly ToolStripMenuItem _miOffNow;
+        private readonly ToolStripMenuItem _miRestoreBright;
         private readonly ToolStripMenuItem _miModeSafe;
         private readonly ToolStripMenuItem _miModeDpms;
         private readonly ToolStripMenuItem _miPause;
         private readonly ToolStripMenuItem _miIgnoreFs;
+        private readonly ToolStripMenuItem _miIgnoreApps;
         private readonly ToolStripMenuItem _miAutoReOff;
         private readonly ToolStripMenuItem _miKeepAwake;
         private readonly ToolStripMenuItem _miAutostart;
@@ -720,6 +1256,7 @@ namespace ScreenGuard
         private readonly System.Windows.Forms.Timer _tickTimer;
         private readonly EventWaitHandle _offNowEvent;
         private readonly EventWaitHandle _onNowEvent;
+        private readonly EventWaitHandle _restoreBrightEvent;
         private readonly Thread _eventThread;
         private volatile bool _shuttingDown;
 
@@ -731,6 +1268,7 @@ namespace ScreenGuard
         private long _manualGraceUntilMs;
         private long _pendingManualOffAtMs;
         private long _lastKeepAwakeRefreshMs;
+        private long _lastInhibitCheckMs;
 
         private long _mouseJitterWindowStartMs;
         private int _mouseJitterAccum;
@@ -739,17 +1277,19 @@ namespace ScreenGuard
         private bool _awayTurnedOffByUs;
         private bool _awayUsedSafeMode;
         private int _consecutiveOffAttempts;
+        private string _activeInhibitor = null;
 
         private IntPtr _rawBuf = IntPtr.Zero;
         private uint _rawBufSize = 0;
 
-        public GuardForm(string offNowEventName, string onNowEventName, bool startOffNow)
+        public GuardForm(string offNowEventName, string onNowEventName, string restoreBrightEventName, bool startOffNow)
         {
             _cfgPath = Path.Combine(GetAppDir(), "config.ini");
             _cfg = GuardConfig.Load(_cfgPath);
             _cfg.Save(_cfgPath);
 
             MonitorController.RecoverSavedBrightnessIfAny(_cfg.UsbHubMonitorMatch);
+            MonitorController.SnapshotNormalBrightnessAsync();
 
             long now = NowMs();
             _lastHumanInputMs = now;
@@ -757,6 +1297,7 @@ namespace ScreenGuard
             _manualGraceUntilMs = 0;
             _pendingManualOffAtMs = 0;
             _lastKeepAwakeRefreshMs = 0;
+            _lastInhibitCheckMs = 0;
 
             ShowInTaskbar = false;
             WindowState = FormWindowState.Minimized;
@@ -777,6 +1318,14 @@ namespace ScreenGuard
             _miOffNow = new ToolStripMenuItem("Погасить экраны сейчас (Ctrl+Alt+Pause)");
             _miOffNow.Click += delegate { ScheduleManualOff(); };
             _menu.Items.Add(_miOffNow);
+
+            _miRestoreBright = new ToolStripMenuItem("Восстановить яркость всех мониторов");
+            _miRestoreBright.Click += delegate
+            {
+                WakeFromAway("manual restore brightness");
+                MonitorController.ForceRestoreAllBrightnessAsync(_cfg.UsbHubMonitorMatch);
+            };
+            _menu.Items.Add(_miRestoreBright);
 
             _menu.Items.Add(new ToolStripSeparator());
 
@@ -817,6 +1366,18 @@ namespace ScreenGuard
             }
             _menu.Items.Add(miTimeoutRoot);
 
+            _miIgnoreApps = new ToolStripMenuItem("Не гасить при открытом Elgato Studio / OBS");
+            _miIgnoreApps.CheckOnClick = true;
+            _miIgnoreApps.Checked = _cfg.IgnoreKeepAwakeApps;
+            _miIgnoreApps.Click += delegate
+            {
+                _cfg.IgnoreKeepAwakeApps = _miIgnoreApps.Checked;
+                _cfg.Save(_cfgPath);
+                UpdateInhibitor(true);
+                UpdateTrayVisuals();
+            };
+            _menu.Items.Add(_miIgnoreApps);
+
             _miIgnoreFs = new ToolStripMenuItem("Не гасить в полноэкранных видео/играх");
             _miIgnoreFs.CheckOnClick = true;
             _miIgnoreFs.Checked = _cfg.IgnoreFullscreen;
@@ -824,6 +1385,8 @@ namespace ScreenGuard
             {
                 _cfg.IgnoreFullscreen = _miIgnoreFs.Checked;
                 _cfg.Save(_cfgPath);
+                UpdateInhibitor(true);
+                UpdateTrayVisuals();
             };
             _menu.Items.Add(_miIgnoreFs);
 
@@ -857,6 +1420,13 @@ namespace ScreenGuard
                 _miAutostart.Checked = File.Exists(GetStartupShortcutPath());
             };
             _menu.Items.Add(_miAutostart);
+
+            ToolStripMenuItem miOpenCfg = new ToolStripMenuItem("Открыть config.ini (исключения и настройки)");
+            miOpenCfg.Click += delegate
+            {
+                try { Process.Start("notepad.exe", _cfgPath); } catch { }
+            };
+            _menu.Items.Add(miOpenCfg);
 
             _menu.Items.Add(new ToolStripSeparator());
 
@@ -903,6 +1473,7 @@ namespace ScreenGuard
 
             _offNowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, offNowEventName);
             _onNowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, onNowEventName);
+            _restoreBrightEvent = new EventWaitHandle(false, EventResetMode.AutoReset, restoreBrightEventName);
             _eventThread = new Thread(WaitEventsLoop);
             _eventThread.IsBackground = true;
             _eventThread.Start();
@@ -912,8 +1483,11 @@ namespace ScreenGuard
             _tickTimer.Tick += OnTick;
             _tickTimer.Start();
 
+            UpdateInhibitor(true);
             UpdateTrayVisuals();
-            Log("Started. Timeout=" + _cfg.TimeoutMinutes + "m SafeUsbHub=" + _cfg.SafeUsbHubMode + " HubMatch=" + _cfg.UsbHubMonitorMatch + " IgnoreFS=" + _cfg.IgnoreFullscreen + " KeepAwake=" + _cfg.KeepSystemAwake);
+            Log("Started. Timeout=" + _cfg.TimeoutMinutes + "m SafeUsbHub=" + _cfg.SafeUsbHubMode
+                + " HubMatch=" + _cfg.UsbHubMonitorMatch + " IgnoreFS=" + _cfg.IgnoreFullscreen
+                + " IgnoreApps=" + _cfg.IgnoreKeepAwakeApps + " KeepAwake=" + _cfg.KeepSystemAwake);
 
             if (startOffNow)
             {
@@ -966,7 +1540,7 @@ namespace ScreenGuard
 
         private void WaitEventsLoop()
         {
-            WaitHandle[] handles = new WaitHandle[] { _offNowEvent, _onNowEvent };
+            WaitHandle[] handles = new WaitHandle[] { _offNowEvent, _onNowEvent, _restoreBrightEvent };
             while (!_shuttingDown)
             {
                 try
@@ -980,6 +1554,18 @@ namespace ScreenGuard
                     else if (idx == 1)
                     {
                         try { BeginInvoke((MethodInvoker)delegate { WakeFromAway("cli --on-now"); }); } catch { }
+                    }
+                    else if (idx == 2)
+                    {
+                        try
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                WakeFromAway("cli --restore-brightness");
+                                MonitorController.ForceRestoreAllBrightnessAsync(_cfg.UsbHubMonitorMatch);
+                            });
+                        }
+                        catch { }
                     }
                 }
                 catch
@@ -1064,6 +1650,35 @@ namespace ScreenGuard
             {
                 Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
             }
+        }
+
+        private string UpdateInhibitor(bool force)
+        {
+            long now = NowMs();
+            if (!force && (now - _lastInhibitCheckMs) < 3000)
+            {
+                return _activeInhibitor;
+            }
+            _lastInhibitCheckMs = now;
+
+            string prev = _activeInhibitor;
+            string cur = null;
+
+            if (_cfg.IgnoreKeepAwakeApps)
+            {
+                cur = WindowWatcher.FindKeepAwakeApp(_cfg.KeepAwakeProcesses);
+            }
+            if (cur == null && _cfg.IgnoreFullscreen)
+            {
+                cur = WindowWatcher.FindFullscreenApp();
+            }
+
+            _activeInhibitor = cur;
+            if (prev != cur)
+            {
+                Log("Inhibitor changed: " + (prev ?? "none") + " -> " + (cur ?? "none"));
+            }
+            return _activeInhibitor;
         }
 
         private void ShowCurtains()
@@ -1155,48 +1770,6 @@ namespace ScreenGuard
                 Log("Waking monitors (" + reason + ")");
             }
             UpdateTrayVisuals();
-        }
-
-        public static bool CheckFullscreenNow()
-        {
-            int state;
-            if (Native.SHQueryUserNotificationState(out state) == 0 && state == Native.QUNS_RUNNING_D3D_FULL_SCREEN)
-            {
-                return true;
-            }
-
-            IntPtr fg = Native.GetForegroundWindow();
-            if (fg == IntPtr.Zero || fg == Native.GetShellWindow() || fg == Native.GetDesktopWindow())
-            {
-                return false;
-            }
-
-            StringBuilder cls = new StringBuilder(64);
-            Native.GetClassName(fg, cls, cls.Capacity);
-            string c = cls.ToString();
-            if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd")
-            {
-                return false;
-            }
-
-            int style = Native.GetWindowLong(fg, Native.GWL_STYLE);
-            if ((style & Native.WS_CAPTION) == Native.WS_CAPTION)
-            {
-                return false;
-            }
-
-            Native.RECT wr;
-            if (!Native.GetWindowRect(fg, out wr)) return false;
-            IntPtr hMon = Native.MonitorFromWindow(fg, Native.MONITOR_DEFAULTTONEAREST);
-            if (hMon == IntPtr.Zero) return false;
-            Native.MONITORINFO mi = new Native.MONITORINFO();
-            mi.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
-            if (!Native.GetMonitorInfo(hMon, ref mi)) return false;
-
-            return wr.Left <= mi.rcMonitor.Left + 2
-                && wr.Top <= mi.rcMonitor.Top + 2
-                && wr.Right >= mi.rcMonitor.Right - 2
-                && wr.Bottom >= mi.rcMonitor.Bottom - 2;
         }
 
         private void OnHumanPhysicalInput()
@@ -1350,18 +1923,24 @@ namespace ScreenGuard
 
             if (!_cfg.Paused)
             {
+                string inhibitor = !_awayTurnedOffByUs ? UpdateInhibitor(false) : null;
                 long idleMs = now - _lastHumanInputMs;
                 long timeoutMs = (long)_cfg.TimeoutMinutes * 60L * 1000L;
 
-                if (!_awayTurnedOffByUs && idleMs >= timeoutMs && _displayState != 0)
+                if (!_awayTurnedOffByUs && inhibitor != null)
                 {
-                    if (_cfg.IgnoreFullscreen && CheckFullscreenNow())
+                    // Keep idle timer fresh while user is watching fullscreen video or playing via Elgato Studio
+                    _lastHumanInputMs = now;
+                }
+                else if (!_awayTurnedOffByUs && idleMs >= timeoutMs && _displayState != 0)
+                {
+                    if ((now - _lastOffCommandMs) >= 10000)
                     {
-                        // User is in fullscreen game/video
-                    }
-                    else if ((now - _lastOffCommandMs) >= 10000)
-                    {
-                        TurnOffMonitors("idle " + (idleMs / 1000) + "s");
+                        // Re-check immediately before blanking to avoid any race
+                        if (UpdateInhibitor(true) == null)
+                        {
+                            TurnOffMonitors("idle " + (idleMs / 1000) + "s");
+                        }
                     }
                 }
                 else if (_awayTurnedOffByUs && !_awayUsedSafeMode && _cfg.AutoReOffWhenAgentsWake && _displayState != 0 && now >= _manualGraceUntilMs)
@@ -1378,10 +1957,15 @@ namespace ScreenGuard
 
         private void RefreshMenuState()
         {
+            UpdateInhibitor(true);
             long idleSec = Math.Max(0, (NowMs() - _lastHumanInputMs) / 1000);
             int totalSec = _cfg.TimeoutMinutes * 60;
             string modeTag = _cfg.SafeUsbHubMode ? "USB-Safe" : "DPMS";
-            string stateStr = _cfg.Paused ? "ПАУЗА" : (_awayTurnedOffByUs ? "Экраны погашены" : "Активен");
+            string stateStr;
+            if (_cfg.Paused) stateStr = "ПАУЗА";
+            else if (_awayTurnedOffByUs) stateStr = "Экраны погашены";
+            else if (_activeInhibitor != null) stateStr = "Не гасит (" + _activeInhibitor + ")";
+            else stateStr = "Активен";
 
             _miStatus.Text = string.Format(
                 "{0} ({1}) · бездействие {2} / {3}",
@@ -1400,6 +1984,7 @@ namespace ScreenGuard
                 _timeoutItems[i].Checked = (mins == _cfg.TimeoutMinutes);
             }
 
+            _miIgnoreApps.Checked = _cfg.IgnoreKeepAwakeApps;
             _miIgnoreFs.Checked = _cfg.IgnoreFullscreen;
             _miAutoReOff.Checked = _cfg.AutoReOffWhenAgentsWake;
             _miKeepAwake.Checked = _cfg.KeepSystemAwake;
@@ -1428,6 +2013,13 @@ namespace ScreenGuard
             {
                 _tray.Icon = _iconOff;
                 SetTrayText("ScreenGuard: экраны ВЫКЛ (ПК работает)");
+                return;
+            }
+
+            if (_activeInhibitor != null)
+            {
+                _tray.Icon = _iconPaused;
+                SetTrayText("ScreenGuard: активно " + _activeInhibitor + " (не гашу)");
                 return;
             }
 
@@ -1590,6 +2182,7 @@ namespace ScreenGuard
             }
             try { if (_offNowEvent != null) _offNowEvent.Set(); } catch { }
             try { if (_onNowEvent != null) _onNowEvent.Set(); } catch { }
+            try { if (_restoreBrightEvent != null) _restoreBrightEvent.Set(); } catch { }
         }
 
         private void ExitApp()
