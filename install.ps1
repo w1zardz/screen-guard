@@ -6,10 +6,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+Stop-ScheduledTask -TaskName "ScreenGuard_Tray" -ErrorAction SilentlyContinue
 Get-Process ScreenGuard -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+for ($i = 0; $i -lt 30; $i++) {
+    if (-not (Get-Process ScreenGuard -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 200
+}
 
 & (Join-Path $PSScriptRoot "build.ps1") -OutDir $InstallDir
+if ($LASTEXITCODE -ne 0) {
+    throw "Build failed with exit code $LASTEXITCODE"
+}
 Copy-Item (Join-Path $PSScriptRoot "src\ScreenGuard.cs") (Join-Path $InstallDir "ScreenGuard.cs") -Force
 
 $exe = Join-Path $InstallDir "ScreenGuard.exe"

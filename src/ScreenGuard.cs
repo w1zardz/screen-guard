@@ -120,13 +120,15 @@ namespace ScreenGuard
             int hr = Native.SHQueryUserNotificationState(out state);
             string fsApp = WindowWatcher.FindFullscreenApp();
             string keepApp = WindowWatcher.FindKeepAwakeApp(cfg.KeepAwakeProcesses);
+            string camApp = WindowWatcher.FindActiveWebcamApp();
             string mons = MonitorController.ProbeMonitorsSummary(cfg.UsbHubMonitorMatch);
             string msg = string.Format(
-                "ScreenGuard diag OK | QUNS={0} (hr=0x{1:X}) | Fullscreen={2} | KeepAwakeApp={3} | StartupLnk={4}{5}{6}",
+                "ScreenGuard diag OK | QUNS={0} (hr=0x{1:X}) | Fullscreen={2} | KeepAwakeApp={3} | ActiveWebcam={4} | StartupLnk={5}{6}{7}",
                 state,
                 hr,
                 string.IsNullOrEmpty(fsApp) ? "False" : fsApp,
                 string.IsNullOrEmpty(keepApp) ? "None" : keepApp,
+                string.IsNullOrEmpty(camApp) ? "None" : camApp,
                 File.Exists(GuardForm.GetStartupShortcutPath()),
                 Environment.NewLine,
                 mons
@@ -153,7 +155,6 @@ namespace ScreenGuard
         public const uint RID_INPUT = 0x10000003;
         public const uint RIM_TYPEMOUSE = 0;
         public const uint RIM_TYPEKEYBOARD = 1;
-        public const uint RIM_TYPEHID = 2;
 
         public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
 
@@ -165,6 +166,7 @@ namespace ScreenGuard
         public const uint MOD_CONTROL = 0x0002;
         public const uint MOD_NOREPEAT = 0x4000;
         public const uint VK_PAUSE = 0x13;
+        public const ushort VK_ESCAPE = 0x1B;
 
         public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 
@@ -177,11 +179,11 @@ namespace ScreenGuard
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_NOACTIVATE = 0x08000000;
 
+        public const uint LWA_ALPHA = 0x00000002;
         public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
         public const uint MONITOR_DEFAULTTONEAREST = 2;
         public const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
 
-        public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         public const int DWMWA_CLOAKED = 14;
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -226,6 +228,36 @@ namespace ScreenGuard
             [FieldOffset(12)] public int lLastX;
             [FieldOffset(16)] public int lLastY;
             [FieldOffset(20)] public uint ulExtraInformation;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWKEYBOARD
+        {
+            public ushort MakeCode;
+            public ushort Flags;
+            public ushort Reserved;
+            public ushort VKey;
+            public uint Message;
+            public uint ExtraInformation;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct XINPUT_GAMEPAD
+        {
+            public ushort wButtons;
+            public byte bLeftTrigger;
+            public byte bRightTrigger;
+            public short sThumbLX;
+            public short sThumbLY;
+            public short sThumbRX;
+            public short sThumbRY;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct XINPUT_STATE
+        {
+            public uint dwPacketNumber;
+            public XINPUT_GAMEPAD Gamepad;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -379,11 +411,11 @@ namespace ScreenGuard
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
-        [DllImport("dwmapi.dll")]
-        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
-
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -407,10 +439,53 @@ namespace ScreenGuard
         public static extern bool SetMonitorBrightness(IntPtr hMonitor, uint dwNewBrightness);
 
         [DllImport("dxva2.dll", SetLastError = true)]
+        public static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr hMonitor, byte bVCPCode, IntPtr pvct, out uint pdwCurrentValue, out uint pdwMaximumValue);
+
+        [DllImport("dxva2.dll", SetLastError = true)]
         public static extern bool SetVCPFeature(IntPtr hMonitor, byte bVCPCode, uint dwNewValue);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
+        private static extern uint XInputGetState14(uint dwUserIndex, out XINPUT_STATE pState);
+
+        [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
+        private static extern uint XInputGetState910(uint dwUserIndex, out XINPUT_STATE pState);
+
+        private static int _xinputMode = 0; // 0=unknown, 1=1_4, 2=9_1_0, -1=unavailable
+
+        public static bool TryGetXInputState(uint slot, out XINPUT_STATE state)
+        {
+            state = new XINPUT_STATE();
+            if (_xinputMode < 0) return false;
+            if (_xinputMode == 0 || _xinputMode == 1)
+            {
+                try
+                {
+                    uint r = XInputGetState14(slot, out state);
+                    _xinputMode = 1;
+                    return r == 0;
+                }
+                catch
+                {
+                    _xinputMode = 2;
+                }
+            }
+            if (_xinputMode == 2)
+            {
+                try
+                {
+                    uint r = XInputGetState910(slot, out state);
+                    return r == 0;
+                }
+                catch
+                {
+                    _xinputMode = -1;
+                }
+            }
+            return false;
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
@@ -432,6 +507,49 @@ namespace ScreenGuard
             {
                 try { SetProcessDPIAware(); } catch { }
             }
+        }
+    }
+
+    sealed class GamepadPoller
+    {
+        private readonly uint[] _lastPackets = new uint[4];
+        private readonly bool[] _connected = new bool[4];
+
+        // Returns true ONLY on real player input (buttons, triggers > 40, or sticks beyond deadzone 9000).
+        // Completely ignores resting controllers, DualSense gyro noise, and stick drift!
+        public bool HasActiveInput()
+        {
+            bool active = false;
+            for (uint i = 0; i < 4; i++)
+            {
+                Native.XINPUT_STATE st;
+                if (Native.TryGetXInputState(i, out st))
+                {
+                    bool firstSeen = !_connected[i];
+                    _connected[i] = true;
+                    bool pktChanged = !firstSeen && (st.dwPacketNumber != _lastPackets[i]);
+                    _lastPackets[i] = st.dwPacketNumber;
+
+                    Native.XINPUT_GAMEPAD g = st.Gamepad;
+                    bool pressed = g.wButtons != 0
+                        || g.bLeftTrigger > 40
+                        || g.bRightTrigger > 40
+                        || Math.Abs((int)g.sThumbLX) > 9000
+                        || Math.Abs((int)g.sThumbLY) > 9000
+                        || Math.Abs((int)g.sThumbRX) > 9000
+                        || Math.Abs((int)g.sThumbRY) > 9000;
+
+                    if (pressed || (pktChanged && (g.wButtons != 0 || g.bLeftTrigger > 15 || g.bRightTrigger > 15)))
+                    {
+                        active = true;
+                    }
+                }
+                else
+                {
+                    _connected[i] = false;
+                }
+            }
+            return active;
         }
     }
 
@@ -657,6 +775,62 @@ namespace ScreenGuard
 
             return found;
         }
+
+        public static string FindActiveWebcamApp()
+        {
+            try
+            {
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"))
+                {
+                    if (root == null) return null;
+                    string found = ScanConsentSubkey(root);
+                    if (found != null) return found;
+                    using (RegistryKey nonPackaged = root.OpenSubKey("NonPackaged"))
+                    {
+                        if (nonPackaged != null) return ScanConsentSubkey(nonPackaged);
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string ScanConsentSubkey(RegistryKey parent)
+        {
+            string[] names = parent.GetSubKeyNames();
+            for (int i = 0; i < names.Length; i++)
+            {
+                string name = names[i];
+                if (name.Equals("NonPackaged", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    using (RegistryKey sub = parent.OpenSubKey(name))
+                    {
+                        if (sub == null) continue;
+                        object startObj = sub.GetValue("LastUsedTimeStart");
+                        object stopObj = sub.GetValue("LastUsedTimeStop");
+                        if (startObj is long && stopObj is long)
+                        {
+                            long start = (long)startObj;
+                            long stop = (long)stopObj;
+                            if (start > 0 && stop == 0)
+                            {
+                                // Extract readable executable or package name
+                                int hash = name.LastIndexOf('#');
+                                string clean = hash >= 0 ? name.Substring(hash + 1) : name;
+                                if (clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    clean = clean.Substring(0, clean.Length - 4);
+                                }
+                                return "Камера (" + clean + ")";
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
     }
 
     sealed class BlackoutCurtain : Form
@@ -694,6 +868,8 @@ namespace ScreenGuard
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            // Explicitly commit opaque alpha=255 for WS_EX_LAYERED (otherwise DWM may leave alpha=0!)
+            Native.SetLayeredWindowAttributes(Handle, 0, 255, Native.LWA_ALPHA);
             // Exclude from screen captures (BitBlt / DXGI / Playwright / Unity / OBS)
             Native.SetWindowDisplayAffinity(Handle, Native.WDA_EXCLUDEFROMCAPTURE);
         }
@@ -729,6 +905,7 @@ namespace ScreenGuard
         private static readonly Dictionary<string, uint> _savedBrightness = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, uint> _normalBrightness = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         private static int _ddcGen = 0;
+        private static long _lastStandbySentMs = 0;
 
         private static string SavedBrightnessPath()
         {
@@ -901,14 +1078,15 @@ namespace ScreenGuard
 
         public static void RecoverSavedBrightnessIfAny(string usbHubMatch)
         {
+            bool hasSaved;
             lock (_ddcLock)
             {
                 LoadDictFromFile(NormalBrightnessPath(), _normalBrightness);
-                if (!File.Exists(SavedBrightnessPath())) return;
                 _savedBrightness.Clear();
                 LoadDictFromFile(SavedBrightnessPath(), _savedBrightness);
+                hasSaved = _savedBrightness.Count > 0;
             }
-            if (_savedBrightness.Count > 0)
+            if (hasSaved)
             {
                 RestoreSafeBlackoutSync(usbHubMatch);
             }
@@ -942,6 +1120,7 @@ namespace ScreenGuard
                 lock (_ddcLock)
                 {
                     if (Volatile.Read(ref _ddcGen) != myGen) return;
+                    LoadDictFromFile(NormalBrightnessPath(), _normalBrightness);
                     int idx = 0;
                     Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
                     {
@@ -966,11 +1145,12 @@ namespace ScreenGuard
                                     uint mn, cur, mx;
                                     if (Native.GetMonitorBrightness(pm, out mn, out cur, out mx))
                                     {
-                                        if (!_savedBrightness.ContainsKey(id) && cur > 5)
+                                        if (!_savedBrightness.ContainsKey(id))
                                         {
-                                            _savedBrightness[id] = cur;
-                                            _normalBrightness[id] = cur;
-                                            // Persist BEFORE changing brightness so a crash/wake never loses original brightness
+                                            uint toSave = cur > 5 ? cur : (_normalBrightness.ContainsKey(id) ? _normalBrightness[id] : 70u);
+                                            _savedBrightness[id] = toSave;
+                                            if (cur >= 20) _normalBrightness[id] = cur;
+                                            // Persist BEFORE changing brightness so crash/wake never loses original level
                                             SaveDictToFile(SavedBrightnessPath(), _savedBrightness);
                                             SaveDictToFile(NormalBrightnessPath(), _normalBrightness);
                                         }
@@ -979,9 +1159,9 @@ namespace ScreenGuard
                                 }
                                 else
                                 {
-                                    // Non-hub monitors: put directly into hardware standby (0xD6=4) WITHOUT altering their brightness register!
-                                    // That way their backlight turns completely off, and when they wake (0xD6=1) they immediately return at native brightness.
+                                    // Non-hub monitors: hardware standby (0xD6=4) WITHOUT touching brightness register!
                                     Native.SetVCPFeature(pm, Native.VCP_POWER_MODE, 4);
+                                    _lastStandbySentMs = GuardForm.NowMs();
                                 }
                             }
                             Native.DestroyPhysicalMonitors(count, arr);
@@ -997,20 +1177,22 @@ namespace ScreenGuard
             int myGen = Interlocked.Increment(ref _ddcGen);
             ThreadPool.QueueUserWorkItem(delegate
             {
-                RestoreSafeBlackoutCore(myGen, usbHubMatch);
+                RestoreSafeBlackoutCore(myGen, usbHubMatch, true);
             });
         }
 
         public static void RestoreSafeBlackoutSync(string usbHubMatch)
         {
             int myGen = Interlocked.Increment(ref _ddcGen);
-            RestoreSafeBlackoutCore(myGen, usbHubMatch);
+            RestoreSafeBlackoutCore(myGen, usbHubMatch, false);
         }
 
-        private static void RestoreSafeBlackoutCore(int myGen, string usbHubMatch)
+        private static void RestoreSafeBlackoutCore(int myGen, string usbHubMatch, bool allowFollowupWake)
         {
+            bool needFollowupWake = false;
             lock (_ddcLock)
             {
+                LoadDictFromFile(NormalBrightnessPath(), _normalBrightness);
                 int idx = 0;
                 List<string> restoredIds = new List<string>();
                 Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
@@ -1032,19 +1214,34 @@ namespace ScreenGuard
                             if (!keepHub)
                             {
                                 Native.SetVCPFeature(pm, Native.VCP_POWER_MODE, 1);
+                                // If monitor was just told to sleep <1.8s ago, schedule a follow-up wake pulse
+                                if (allowFollowupWake && (GuardForm.NowMs() - _lastStandbySentMs) < 1800)
+                                {
+                                    needFollowupWake = true;
+                                }
                             }
 
                             uint saved;
                             if (_savedBrightness.TryGetValue(id, out saved))
                             {
-                                if (!keepHub)
-                                {
-                                    // Give waking standby monitor time before sending DDC brightness
-                                    Thread.Sleep(400);
-                                }
+                                if (!keepHub) Thread.Sleep(400);
                                 if (SetBrightnessVerified(pm, saved, 5))
                                 {
                                     restoredIds.Add(id);
+                                }
+                            }
+                            else if (!keepHub)
+                            {
+                                // Self-healing guard: if a side monitor somehow ended up at <10 brightness, restore it!
+                                uint mn, cur, mx;
+                                uint norm;
+                                if (Native.GetMonitorBrightness(pm, out mn, out cur, out mx)
+                                    && cur < 10
+                                    && _normalBrightness.TryGetValue(id, out norm)
+                                    && norm >= 20)
+                                {
+                                    Thread.Sleep(400);
+                                    SetBrightnessVerified(pm, norm, 4);
                                 }
                             }
                         }
@@ -1058,6 +1255,39 @@ namespace ScreenGuard
                     _savedBrightness.Remove(restoredIds[i]);
                 }
                 SaveDictToFile(SavedBrightnessPath(), _savedBrightness);
+            }
+
+            if (needFollowupWake && Volatile.Read(ref _ddcGen) == myGen)
+            {
+                Thread.Sleep(1400);
+                if (Volatile.Read(ref _ddcGen) != myGen) return;
+                lock (_ddcLock)
+                {
+                    if (Volatile.Read(ref _ddcGen) != myGen) return;
+                    Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
+                    {
+                        if (Volatile.Read(ref _ddcGen) != myGen) return false;
+                        uint count = 0;
+                        if (!Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) || count == 0) return true;
+                        Native.PHYSICAL_MONITOR[] arr = new Native.PHYSICAL_MONITOR[count];
+                        if (Native.GetPhysicalMonitorsFromHMONITOR(hMon, count, arr))
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (!IsUsbHubHostMonitor(arr[i].szPhysicalMonitorDescription, usbHubMatch))
+                                {
+                                    uint pCur, pMax;
+                                    if (!Native.GetVCPFeatureAndVCPFeatureReply(arr[i].hPhysicalMonitor, Native.VCP_POWER_MODE, IntPtr.Zero, out pCur, out pMax) || pCur != 1)
+                                    {
+                                        Native.SetVCPFeature(arr[i].hPhysicalMonitor, Native.VCP_POWER_MODE, 1);
+                                    }
+                                }
+                            }
+                            Native.DestroyPhysicalMonitors(count, arr);
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                }
             }
         }
 
@@ -1101,7 +1331,7 @@ namespace ScreenGuard
                             string id = GetMonitorStableId(hMon, desc, idx);
 
                             Native.SetVCPFeature(pm, Native.VCP_POWER_MODE, 1);
-                            Thread.Sleep(200);
+                            Thread.Sleep(250);
 
                             uint target = 0;
                             uint saved;
@@ -1148,10 +1378,13 @@ namespace ScreenGuard
 
     sealed class GuardConfig
     {
+        public const string DefaultKeepAwakeProcesses = "Elgato.Studio,4KCaptureUtility,obs64,vlc,mpv,mpc-hc64,mpc-be64,PotPlayerMini64,RemotePlay,TikTok LIVE Studio";
+
         public int TimeoutMinutes = 5;
         public bool IgnoreFullscreen = true;
         public bool IgnoreKeepAwakeApps = true;
-        public string KeepAwakeProcesses = "Elgato.Studio,4KCaptureUtility,obs64";
+        public bool IgnoreActiveWebcam = true;
+        public string KeepAwakeProcesses = DefaultKeepAwakeProcesses;
         public bool AutoReOffWhenAgentsWake = true;
         public bool KeepSystemAwake = true;
         public bool Paused = false;
@@ -1180,6 +1413,8 @@ namespace ScreenGuard
                         cfg.IgnoreFullscreen = IsTrue(val);
                     else if (key == "IgnoreKeepAwakeApps")
                         cfg.IgnoreKeepAwakeApps = IsTrue(val);
+                    else if (key == "IgnoreActiveWebcam")
+                        cfg.IgnoreActiveWebcam = IsTrue(val);
                     else if (key == "KeepAwakeProcesses")
                         cfg.KeepAwakeProcesses = val;
                     else if (key == "AutoReOffWhenAgentsWake")
@@ -1203,7 +1438,7 @@ namespace ScreenGuard
             return val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase);
         }
 
-        public void Save(string path)
+        public DateTime Save(string path)
         {
             try
             {
@@ -1215,13 +1450,18 @@ namespace ScreenGuard
                 sb.AppendLine("UsbHubMonitorMatch=" + UsbHubMonitorMatch);
                 sb.AppendLine("IgnoreFullscreen=" + (IgnoreFullscreen ? "1" : "0"));
                 sb.AppendLine("IgnoreKeepAwakeApps=" + (IgnoreKeepAwakeApps ? "1" : "0"));
+                sb.AppendLine("IgnoreActiveWebcam=" + (IgnoreActiveWebcam ? "1" : "0"));
                 sb.AppendLine("KeepAwakeProcesses=" + KeepAwakeProcesses);
                 sb.AppendLine("AutoReOffWhenAgentsWake=" + (AutoReOffWhenAgentsWake ? "1" : "0"));
                 sb.AppendLine("KeepSystemAwake=" + (KeepSystemAwake ? "1" : "0"));
                 sb.AppendLine("Paused=" + (Paused ? "1" : "0"));
                 File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
+                return File.GetLastWriteTimeUtc(path);
             }
-            catch { }
+            catch
+            {
+                return DateTime.MinValue;
+            }
         }
     }
 
@@ -1230,8 +1470,10 @@ namespace ScreenGuard
         private const int HotkeyIdOffNow = 1001;
         private static readonly int[] TimeoutChoices = new int[] { 1, 2, 3, 5, 10, 15, 30 };
 
-        private readonly GuardConfig _cfg;
+        private GuardConfig _cfg;
         private readonly string _cfgPath;
+        private DateTime _cfgLastWriteUtc;
+
         private readonly NotifyIcon _tray;
         private readonly ContextMenuStrip _menu;
         private readonly ToolStripMenuItem _miStatus;
@@ -1239,9 +1481,14 @@ namespace ScreenGuard
         private readonly ToolStripMenuItem _miRestoreBright;
         private readonly ToolStripMenuItem _miModeSafe;
         private readonly ToolStripMenuItem _miModeDpms;
-        private readonly ToolStripMenuItem _miPause;
+        private readonly ToolStripMenuItem _miPauseOff;
+        private readonly ToolStripMenuItem _miPause30;
+        private readonly ToolStripMenuItem _miPause60;
+        private readonly ToolStripMenuItem _miPause180;
+        private readonly ToolStripMenuItem _miPauseForever;
         private readonly ToolStripMenuItem _miIgnoreFs;
         private readonly ToolStripMenuItem _miIgnoreApps;
+        private readonly ToolStripMenuItem _miIgnoreCam;
         private readonly ToolStripMenuItem _miAutoReOff;
         private readonly ToolStripMenuItem _miKeepAwake;
         private readonly ToolStripMenuItem _miAutostart;
@@ -1252,6 +1499,7 @@ namespace ScreenGuard
         private readonly Icon _iconOff;
 
         private readonly List<BlackoutCurtain> _curtains = new List<BlackoutCurtain>();
+        private readonly GamepadPoller _gamepad = new GamepadPoller();
 
         private readonly System.Windows.Forms.Timer _tickTimer;
         private readonly EventWaitHandle _offNowEvent;
@@ -1269,6 +1517,9 @@ namespace ScreenGuard
         private long _pendingManualOffAtMs;
         private long _lastKeepAwakeRefreshMs;
         private long _lastInhibitCheckMs;
+        private long _lastConfigCheckMs;
+        private long _lastNormalSnapMs;
+        private long _pauseUntilMs; // 0 = no timed pause; >0 = timed pause deadline
 
         private long _mouseJitterWindowStartMs;
         private int _mouseJitterAccum;
@@ -1286,18 +1537,14 @@ namespace ScreenGuard
         {
             _cfgPath = Path.Combine(GetAppDir(), "config.ini");
             _cfg = GuardConfig.Load(_cfgPath);
-            _cfg.Save(_cfgPath);
+            _cfgLastWriteUtc = _cfg.Save(_cfgPath);
 
             MonitorController.RecoverSavedBrightnessIfAny(_cfg.UsbHubMonitorMatch);
             MonitorController.SnapshotNormalBrightnessAsync();
 
             long now = NowMs();
             _lastHumanInputMs = now;
-            _lastOffCommandMs = 0;
-            _manualGraceUntilMs = 0;
-            _pendingManualOffAtMs = 0;
-            _lastKeepAwakeRefreshMs = 0;
-            _lastInhibitCheckMs = 0;
+            _lastNormalSnapMs = now;
 
             ShowInTaskbar = false;
             WindowState = FormWindowState.Minimized;
@@ -1331,19 +1578,9 @@ namespace ScreenGuard
 
             ToolStripMenuItem miModeRoot = new ToolStripMenuItem("Режим гашения");
             _miModeSafe = new ToolStripMenuItem("Безопасный (USB-хаб монитора не отваливается)");
-            _miModeSafe.Click += delegate
-            {
-                _cfg.SafeUsbHubMode = true;
-                _cfg.Save(_cfgPath);
-                RefreshMenuState();
-            };
+            _miModeSafe.Click += delegate { _cfg.SafeUsbHubMode = true; SaveConfig(); RefreshMenuState(); };
             _miModeDpms = new ToolStripMenuItem("Полный DPMS (выкл. питание всех мониторов)");
-            _miModeDpms.Click += delegate
-            {
-                _cfg.SafeUsbHubMode = false;
-                _cfg.Save(_cfgPath);
-                RefreshMenuState();
-            };
+            _miModeDpms.Click += delegate { _cfg.SafeUsbHubMode = false; SaveConfig(); RefreshMenuState(); };
             miModeRoot.DropDownItems.Add(_miModeSafe);
             miModeRoot.DropDownItems.Add(_miModeDpms);
             _menu.Items.Add(miModeRoot);
@@ -1357,7 +1594,7 @@ namespace ScreenGuard
                 item.Click += delegate
                 {
                     _cfg.TimeoutMinutes = mins;
-                    _cfg.Save(_cfgPath);
+                    SaveConfig();
                     RefreshMenuState();
                     UpdateTrayVisuals();
                 };
@@ -1366,13 +1603,34 @@ namespace ScreenGuard
             }
             _menu.Items.Add(miTimeoutRoot);
 
-            _miIgnoreApps = new ToolStripMenuItem("Не гасить при открытом Elgato Studio / OBS");
+            ToolStripMenuItem miPauseRoot = new ToolStripMenuItem("Пауза (не гасить экраны)");
+            _miPauseOff = new ToolStripMenuItem("Активен (без паузы)");
+            _miPauseOff.Click += delegate { SetPause(false, 0); };
+            _miPause30 = new ToolStripMenuItem("На 30 минут");
+            _miPause30.Click += delegate { SetPause(true, 30); };
+            _miPause60 = new ToolStripMenuItem("На 1 час");
+            _miPause60.Click += delegate { SetPause(true, 60); };
+            _miPause180 = new ToolStripMenuItem("На 3 часа");
+            _miPause180.Click += delegate { SetPause(true, 180); };
+            _miPauseForever = new ToolStripMenuItem("Бессрочно (до снятия)");
+            _miPauseForever.Click += delegate { SetPause(true, 0); };
+            miPauseRoot.DropDownItems.Add(_miPauseOff);
+            miPauseRoot.DropDownItems.Add(new ToolStripSeparator());
+            miPauseRoot.DropDownItems.Add(_miPause30);
+            miPauseRoot.DropDownItems.Add(_miPause60);
+            miPauseRoot.DropDownItems.Add(_miPause180);
+            miPauseRoot.DropDownItems.Add(_miPauseForever);
+            _menu.Items.Add(miPauseRoot);
+
+            _menu.Items.Add(new ToolStripSeparator());
+
+            _miIgnoreApps = new ToolStripMenuItem("Не гасить при открытых окнах (Elgato Studio / OBS / плееры)");
             _miIgnoreApps.CheckOnClick = true;
             _miIgnoreApps.Checked = _cfg.IgnoreKeepAwakeApps;
             _miIgnoreApps.Click += delegate
             {
                 _cfg.IgnoreKeepAwakeApps = _miIgnoreApps.Checked;
-                _cfg.Save(_cfgPath);
+                SaveConfig();
                 UpdateInhibitor(true);
                 UpdateTrayVisuals();
             };
@@ -1384,11 +1642,23 @@ namespace ScreenGuard
             _miIgnoreFs.Click += delegate
             {
                 _cfg.IgnoreFullscreen = _miIgnoreFs.Checked;
-                _cfg.Save(_cfgPath);
+                SaveConfig();
                 UpdateInhibitor(true);
                 UpdateTrayVisuals();
             };
             _menu.Items.Add(_miIgnoreFs);
+
+            _miIgnoreCam = new ToolStripMenuItem("Не гасить при активной веб-камере (звонки/стрим)");
+            _miIgnoreCam.CheckOnClick = true;
+            _miIgnoreCam.Checked = _cfg.IgnoreActiveWebcam;
+            _miIgnoreCam.Click += delegate
+            {
+                _cfg.IgnoreActiveWebcam = _miIgnoreCam.Checked;
+                SaveConfig();
+                UpdateInhibitor(true);
+                UpdateTrayVisuals();
+            };
+            _menu.Items.Add(_miIgnoreCam);
 
             _miAutoReOff = new ToolStripMenuItem("Повторно гасить, если агент разбудил экран");
             _miAutoReOff.CheckOnClick = true;
@@ -1396,7 +1666,7 @@ namespace ScreenGuard
             _miAutoReOff.Click += delegate
             {
                 _cfg.AutoReOffWhenAgentsWake = _miAutoReOff.Checked;
-                _cfg.Save(_cfgPath);
+                SaveConfig();
             };
             _menu.Items.Add(_miAutoReOff);
 
@@ -1406,7 +1676,7 @@ namespace ScreenGuard
             _miKeepAwake.Click += delegate
             {
                 _cfg.KeepSystemAwake = _miKeepAwake.Checked;
-                _cfg.Save(_cfgPath);
+                SaveConfig();
                 ApplySystemKeepAwake(true);
             };
             _menu.Items.Add(_miKeepAwake);
@@ -1421,34 +1691,12 @@ namespace ScreenGuard
             };
             _menu.Items.Add(_miAutostart);
 
-            ToolStripMenuItem miOpenCfg = new ToolStripMenuItem("Открыть config.ini (исключения и настройки)");
+            ToolStripMenuItem miOpenCfg = new ToolStripMenuItem("Открыть config.ini (горячая перезагрузка)");
             miOpenCfg.Click += delegate
             {
                 try { Process.Start("notepad.exe", _cfgPath); } catch { }
             };
             _menu.Items.Add(miOpenCfg);
-
-            _menu.Items.Add(new ToolStripSeparator());
-
-            _miPause = new ToolStripMenuItem("Пауза (не гасить экраны)");
-            _miPause.CheckOnClick = true;
-            _miPause.Checked = _cfg.Paused;
-            _miPause.Click += delegate
-            {
-                _cfg.Paused = _miPause.Checked;
-                if (_cfg.Paused)
-                {
-                    WakeFromAway("paused");
-                    _pendingManualOffAtMs = 0;
-                }
-                else
-                {
-                    _lastHumanInputMs = NowMs();
-                }
-                _cfg.Save(_cfgPath);
-                UpdateTrayVisuals();
-            };
-            _menu.Items.Add(_miPause);
 
             _menu.Items.Add(new ToolStripSeparator());
 
@@ -1470,6 +1718,8 @@ namespace ScreenGuard
             ApplySystemKeepAwake(true);
 
             SystemEvents.SessionEnding += OnSessionEnding;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
             _offNowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, offNowEventName);
             _onNowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, onNowEventName);
@@ -1487,7 +1737,8 @@ namespace ScreenGuard
             UpdateTrayVisuals();
             Log("Started. Timeout=" + _cfg.TimeoutMinutes + "m SafeUsbHub=" + _cfg.SafeUsbHubMode
                 + " HubMatch=" + _cfg.UsbHubMonitorMatch + " IgnoreFS=" + _cfg.IgnoreFullscreen
-                + " IgnoreApps=" + _cfg.IgnoreKeepAwakeApps + " KeepAwake=" + _cfg.KeepSystemAwake);
+                + " IgnoreApps=" + _cfg.IgnoreKeepAwakeApps + " IgnoreCam=" + _cfg.IgnoreActiveWebcam
+                + " KeepAwake=" + _cfg.KeepSystemAwake);
 
             if (startOffNow)
             {
@@ -1516,6 +1767,77 @@ namespace ScreenGuard
             );
         }
 
+        private void SaveConfig()
+        {
+            _cfgLastWriteUtc = _cfg.Save(_cfgPath);
+        }
+
+        private void CheckHotReloadConfig()
+        {
+            long now = NowMs();
+            if ((now - _lastConfigCheckMs) < 3000) return;
+            _lastConfigCheckMs = now;
+            try
+            {
+                if (!File.Exists(_cfgPath)) return;
+                DateTime mtime = File.GetLastWriteTimeUtc(_cfgPath);
+                if (mtime > _cfgLastWriteUtc)
+                {
+                    _cfgLastWriteUtc = mtime;
+                    _cfg = GuardConfig.Load(_cfgPath);
+                    ApplySystemKeepAwake(true);
+                    UpdateInhibitor(true);
+                    UpdateTrayVisuals();
+                    Log("Config hot-reloaded from disk. Timeout=" + _cfg.TimeoutMinutes + "m KeepAwakeApps=" + _cfg.KeepAwakeProcesses);
+                }
+            }
+            catch { }
+        }
+
+        private bool IsPausedNow()
+        {
+            if (_cfg.Paused) return true;
+            if (_pauseUntilMs > 0)
+            {
+                if (NowMs() < _pauseUntilMs) return true;
+                _pauseUntilMs = 0;
+                _lastHumanInputMs = NowMs();
+                Log("Timed pause expired; resuming screen guard");
+            }
+            return false;
+        }
+
+        private void SetPause(bool pause, int minutes)
+        {
+            if (!pause)
+            {
+                _cfg.Paused = false;
+                _pauseUntilMs = 0;
+                _lastHumanInputMs = NowMs();
+                SaveConfig();
+                Log("Pause disabled");
+            }
+            else if (minutes > 0)
+            {
+                _cfg.Paused = false;
+                _pauseUntilMs = NowMs() + (long)minutes * 60L * 1000L;
+                WakeFromAway("timed pause " + minutes + "m");
+                _pendingManualOffAtMs = 0;
+                SaveConfig();
+                Log("Timed pause enabled for " + minutes + "m");
+            }
+            else
+            {
+                _cfg.Paused = true;
+                _pauseUntilMs = 0;
+                WakeFromAway("indefinite pause");
+                _pendingManualOffAtMs = 0;
+                SaveConfig();
+                Log("Indefinite pause enabled");
+            }
+            UpdateTrayVisuals();
+        }
+
         protected override CreateParams CreateParams
         {
             get
@@ -1536,6 +1858,38 @@ namespace ScreenGuard
         {
             HideCurtains();
             MonitorController.RestoreSafeBlackoutSync(_cfg.UsbHubMonitorMatch);
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            if (_shuttingDown) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_awayTurnedOffByUs && _awayUsedSafeMode)
+                    {
+                        ShowCurtains();
+                    }
+                });
+            }
+            catch { }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (_shuttingDown) return;
+            if (e.Mode == PowerModes.Resume)
+            {
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        WakeFromAway("system resume");
+                    });
+                }
+                catch { }
+            }
         }
 
         private void WaitEventsLoop()
@@ -1577,6 +1931,8 @@ namespace ScreenGuard
 
         private void RegisterRawInput()
         {
+            // Mouse + Keyboard ONLY via Raw Input (hDevice != 0 filters synthetic SendInput).
+            // Gamepads are polled via XInput with deadzone so resting DualSense gyros never reset idle!
             Native.RAWINPUTDEVICE[] core = new Native.RAWINPUTDEVICE[2];
             core[0].usUsagePage = 0x01;
             core[0].usUsage = 0x02; // Mouse
@@ -1593,23 +1949,6 @@ namespace ScreenGuard
             {
                 Log("WARN: RegisterRawInputDevices(core) failed: " + Marshal.GetLastWin32Error());
             }
-
-            try
-            {
-                Native.RAWINPUTDEVICE[] pads = new Native.RAWINPUTDEVICE[2];
-                pads[0].usUsagePage = 0x01;
-                pads[0].usUsage = 0x05; // Gamepad
-                pads[0].dwFlags = Native.RIDEV_INPUTSINK;
-                pads[0].hwndTarget = Handle;
-
-                pads[1].usUsagePage = 0x01;
-                pads[1].usUsage = 0x04; // Joystick
-                pads[1].dwFlags = Native.RIDEV_INPUTSINK;
-                pads[1].hwndTarget = Handle;
-
-                Native.RegisterRawInputDevices(pads, (uint)pads.Length, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
-            }
-            catch { }
         }
 
         private void RegisterPowerNotifications()
@@ -1672,6 +2011,10 @@ namespace ScreenGuard
             {
                 cur = WindowWatcher.FindFullscreenApp();
             }
+            if (cur == null && _cfg.IgnoreActiveWebcam)
+            {
+                cur = WindowWatcher.FindActiveWebcamApp();
+            }
 
             _activeInhibitor = cur;
             if (prev != cur)
@@ -1711,11 +2054,11 @@ namespace ScreenGuard
         private void ScheduleManualOff()
         {
             long now = NowMs();
-            if (_cfg.Paused)
+            if (_cfg.Paused || _pauseUntilMs > 0)
             {
                 _cfg.Paused = false;
-                _miPause.Checked = false;
-                _cfg.Save(_cfgPath);
+                _pauseUntilMs = 0;
+                SaveConfig();
             }
             _pendingManualOffAtMs = now + 1400;
             _manualGraceUntilMs = now + 2600;
@@ -1772,9 +2115,18 @@ namespace ScreenGuard
             UpdateTrayVisuals();
         }
 
-        private void OnHumanPhysicalInput()
+        private void OnHumanPhysicalInput(bool isEscape)
         {
             long now = NowMs();
+            if (isEscape && _pendingManualOffAtMs > 0)
+            {
+                _pendingManualOffAtMs = 0;
+                _manualGraceUntilMs = 0;
+                _lastHumanInputMs = now;
+                Log("Cancelled pending manual off via Escape");
+                UpdateTrayVisuals();
+                return;
+            }
             if (now < _manualGraceUntilMs)
             {
                 return;
@@ -1816,7 +2168,14 @@ namespace ScreenGuard
 
             if (header.dwType == Native.RIM_TYPEKEYBOARD)
             {
-                OnHumanPhysicalInput();
+                bool isEsc = false;
+                if (size >= headerSize + (uint)Marshal.SizeOf(typeof(Native.RAWKEYBOARD)))
+                {
+                    IntPtr kbPtr = new IntPtr(_rawBuf.ToInt64() + headerSize);
+                    Native.RAWKEYBOARD kb = (Native.RAWKEYBOARD)Marshal.PtrToStructure(kbPtr, typeof(Native.RAWKEYBOARD));
+                    isEsc = (kb.VKey == Native.VK_ESCAPE);
+                }
+                OnHumanPhysicalInput(isEsc);
             }
             else if (header.dwType == Native.RIM_TYPEMOUSE)
             {
@@ -1827,7 +2186,7 @@ namespace ScreenGuard
 
                     if (mouse.usButtonFlags != 0 || mouse.usButtonData != 0)
                     {
-                        OnHumanPhysicalInput();
+                        OnHumanPhysicalInput(false);
                     }
                     else
                     {
@@ -1845,15 +2204,11 @@ namespace ScreenGuard
                             {
                                 _mouseJitterAccum = 0;
                                 _mouseJitterWindowStartMs = now;
-                                OnHumanPhysicalInput();
+                                OnHumanPhysicalInput(false);
                             }
                         }
                     }
                 }
-            }
-            else if (header.dwType == Native.RIM_TYPEHID)
-            {
-                OnHumanPhysicalInput();
             }
         }
 
@@ -1905,6 +2260,13 @@ namespace ScreenGuard
         {
             long now = NowMs();
             ApplySystemKeepAwake(false);
+            CheckHotReloadConfig();
+
+            // Poll PC-connected XInput gamepads (with deadzone, ignores resting DualSense gyro)
+            if (_gamepad.HasActiveInput())
+            {
+                OnHumanPhysicalInput(false);
+            }
 
             if (_pendingManualOffAtMs > 0 && now >= _pendingManualOffAtMs)
             {
@@ -1920,8 +2282,14 @@ namespace ScreenGuard
                     _curtains[i].EnsureTopmostNoActivate();
                 }
             }
+            else if (!_awayTurnedOffByUs && (now - _lastNormalSnapMs) >= 300000)
+            {
+                // Periodically refresh remembered normal brightness in case user adjusted OSD buttons
+                _lastNormalSnapMs = now;
+                MonitorController.SnapshotNormalBrightnessAsync();
+            }
 
-            if (!_cfg.Paused)
+            if (!IsPausedNow())
             {
                 string inhibitor = !_awayTurnedOffByUs ? UpdateInhibitor(false) : null;
                 long idleMs = now - _lastHumanInputMs;
@@ -1929,14 +2297,13 @@ namespace ScreenGuard
 
                 if (!_awayTurnedOffByUs && inhibitor != null)
                 {
-                    // Keep idle timer fresh while user is watching fullscreen video or playing via Elgato Studio
+                    // Keep idle timer fresh while user is playing via Elgato Studio, watching fullscreen, or on camera
                     _lastHumanInputMs = now;
                 }
                 else if (!_awayTurnedOffByUs && idleMs >= timeoutMs && _displayState != 0)
                 {
                     if ((now - _lastOffCommandMs) >= 10000)
                     {
-                        // Re-check immediately before blanking to avoid any race
                         if (UpdateInhibitor(true) == null)
                         {
                             TurnOffMonitors("idle " + (idleMs / 1000) + "s");
@@ -1957,18 +2324,27 @@ namespace ScreenGuard
 
         private void RefreshMenuState()
         {
+            CheckHotReloadConfig();
             UpdateInhibitor(true);
-            long idleSec = Math.Max(0, (NowMs() - _lastHumanInputMs) / 1000);
+
+            long now = NowMs();
+            long idleSec = Math.Max(0, (now - _lastHumanInputMs) / 1000);
             int totalSec = _cfg.TimeoutMinutes * 60;
             string modeTag = _cfg.SafeUsbHubMode ? "USB-Safe" : "DPMS";
             string stateStr;
-            if (_cfg.Paused) stateStr = "ПАУЗА";
-            else if (_awayTurnedOffByUs) stateStr = "Экраны погашены";
-            else if (_activeInhibitor != null) stateStr = "Не гасит (" + _activeInhibitor + ")";
-            else stateStr = "Активен";
+            if (_cfg.Paused)
+                stateStr = "ПАУЗА (бессрочно)";
+            else if (_pauseUntilMs > now)
+                stateStr = "ПАУЗА (" + FormatDuration((_pauseUntilMs - now) / 1000) + ")";
+            else if (_awayTurnedOffByUs)
+                stateStr = "Экраны погашены";
+            else if (_activeInhibitor != null)
+                stateStr = "Не гасит: " + _activeInhibitor;
+            else
+                stateStr = "Активен";
 
             _miStatus.Text = string.Format(
-                "{0} ({1}) · бездействие {2} / {3}",
+                "{0} ({1}) · {2} / {3}",
                 stateStr,
                 modeTag,
                 FormatDuration(idleSec),
@@ -1978,6 +2354,13 @@ namespace ScreenGuard
             _miModeSafe.Checked = _cfg.SafeUsbHubMode;
             _miModeDpms.Checked = !_cfg.SafeUsbHubMode;
 
+            bool timedPause = !_cfg.Paused && _pauseUntilMs > now;
+            _miPauseOff.Checked = !_cfg.Paused && !timedPause;
+            _miPauseForever.Checked = _cfg.Paused;
+            _miPause30.Checked = false;
+            _miPause60.Checked = false;
+            _miPause180.Checked = false;
+
             for (int i = 0; i < _timeoutItems.Count; i++)
             {
                 int mins = (int)_timeoutItems[i].Tag;
@@ -1986,44 +2369,48 @@ namespace ScreenGuard
 
             _miIgnoreApps.Checked = _cfg.IgnoreKeepAwakeApps;
             _miIgnoreFs.Checked = _cfg.IgnoreFullscreen;
+            _miIgnoreCam.Checked = _cfg.IgnoreActiveWebcam;
             _miAutoReOff.Checked = _cfg.AutoReOffWhenAgentsWake;
             _miKeepAwake.Checked = _cfg.KeepSystemAwake;
-            _miPause.Checked = _cfg.Paused;
             _miAutostart.Checked = File.Exists(GetStartupShortcutPath());
         }
 
         private void UpdateTrayVisuals()
         {
             if (_tray == null) return;
+            long now = NowMs();
             if (_cfg.Paused)
             {
                 _tray.Icon = _iconPaused;
                 SetTrayText("ScreenGuard: ПАУЗА (экраны не гасятся)");
                 return;
             }
-
+            if (_pauseUntilMs > now)
+            {
+                _tray.Icon = _iconPaused;
+                SetTrayText("ScreenGuard: пауза ещё " + FormatDuration((_pauseUntilMs - now) / 1000));
+                return;
+            }
             if (_pendingManualOffAtMs > 0)
             {
                 _tray.Icon = _iconOff;
-                SetTrayText("ScreenGuard: гашу экраны...");
+                SetTrayText("ScreenGuard: гашу экраны (Esc = отмена)...");
                 return;
             }
-
             if (_awayTurnedOffByUs || _displayState == 0)
             {
                 _tray.Icon = _iconOff;
                 SetTrayText("ScreenGuard: экраны ВЫКЛ (ПК работает)");
                 return;
             }
-
             if (_activeInhibitor != null)
             {
                 _tray.Icon = _iconPaused;
-                SetTrayText("ScreenGuard: активно " + _activeInhibitor + " (не гашу)");
+                SetTrayText("ScreenGuard: " + _activeInhibitor + " (не гашу)");
                 return;
             }
 
-            long idleSec = Math.Max(0, (NowMs() - _lastHumanInputMs) / 1000);
+            long idleSec = Math.Max(0, (now - _lastHumanInputMs) / 1000);
             _tray.Icon = _iconActive;
             SetTrayText(string.Format(
                 "ScreenGuard: {0} мин | бездействие {1}",
@@ -2040,8 +2427,11 @@ namespace ScreenGuard
 
         private static string FormatDuration(long sec)
         {
-            long m = sec / 60;
+            if (sec < 0) sec = 0;
+            long h = sec / 3600;
+            long m = (sec % 3600) / 60;
             long s = sec % 60;
+            if (h > 0) return string.Format("{0}:{1:00}:{2:00}", h, m, s);
             return string.Format("{0:00}:{1:00}", m, s);
         }
 
@@ -2153,6 +2543,8 @@ namespace ScreenGuard
             if (_shuttingDown) return;
             _shuttingDown = true;
             SystemEvents.SessionEnding -= OnSessionEnding;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             if (_tickTimer != null) _tickTimer.Stop();
             HideCurtains();
             if (_awayUsedSafeMode)
